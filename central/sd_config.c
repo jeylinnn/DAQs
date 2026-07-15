@@ -12,7 +12,6 @@
 #include "ff.h"
 #include "f_util.h"
 #include "hw_config.h"
-#include "neopixel.h"
 #include "sd_card.h"
 #include "flash_log.h"
 
@@ -139,19 +138,26 @@ uint8_t sd_get_num_periphs(void) {
     return g_num_periphs;
 }
 
+uint32_t sd_get_sample_hz(void) {
+    return g_target_sample_hz;
+}
+
+void sd_load_config(void) {
+    load_config_from_sd();
+}
+
 static config_state_t load_config_from_sd(void) {
     // Start every prefix at its default ("cap1".."capN") and reset the
-    // peripheral count to its default; config.txt overrides both.
+    // peripheral count / sample rate to their defaults; config.txt overrides all three.
     set_default_prefixes();
     g_num_periphs = DEFAULT_N_PERIPHS;
+    g_target_sample_hz = DEFAULT_SAMPLE_HZ;
 
     // Ensure SD init was attempted
     sd_init();
 
     if (!g_mounted) {
         printf("Config: SD not mounted; using defaults / flash.\n");
-        // LED blue: SHOULD write to flash but not currently implemented
-        neopixel_set_rgb(100, 0, 0); //red
         g_config_state = CONFIG_STATE_NO_SD;
         return g_config_state;
     }
@@ -160,17 +166,14 @@ static config_state_t load_config_from_sd(void) {
     FRESULT fr = f_open(&fil, CONFIG_PATH, FA_READ);
 
     if (fr == FR_NO_FILE) {
-        // SD is there, but no config.txt -> ORANGE state
+        // SD is there, but no config.txt
         printf("Config: %s not found on SD (FR=%d).\n", CONFIG_PATH, fr);
         //**removed fallback to flash config */
-        // Orange LED: SD OK but no config file
-        neopixel_set_rgb(100, 35, 0);
         g_config_state = CONFIG_STATE_NO_FILE;
         return g_config_state;
     } else if (fr != FR_OK) {
         // Some other SD error while opening config.txt
         printf("Config: could not open %s (FR=%d); treating as SD failure.\n", CONFIG_PATH, fr);
-        neopixel_set_rgb(0, 0, 100);
         g_config_state = CONFIG_STATE_NO_SD;
         return g_config_state;
     }
@@ -193,6 +196,22 @@ static config_state_t load_config_from_sd(void) {
                     printf("Config: N=%u\n", g_num_periphs);
                 } else {
                     printf("Config: N out of range; using default %u\n", g_num_periphs);
+                }
+            }
+            continue;
+        }
+
+        // "SAMPLE_HZ = 100000000": set the target capture sample rate.
+        if (strncmp(line, "SAMPLE_HZ", 9) == 0) {
+            const char *q = line + 9;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '=') {
+                long hz = strtol(q + 1, NULL, 10);
+                if (hz >= 1000 && hz <= (long)DEFAULT_SAMPLE_HZ) {
+                    g_target_sample_hz = (uint32_t)hz;
+                    printf("Config: SAMPLE_HZ=%u\n", g_target_sample_hz);
+                } else {
+                    printf("Config: SAMPLE_HZ out of range; using default %u\n", g_target_sample_hz);
                 }
             }
             continue;
@@ -225,8 +244,6 @@ static config_state_t load_config_from_sd(void) {
 
     f_close(&fil);
 
-    // SD present and config parsed: green.
-    neopixel_set_rgb(0, 100, 0);
     g_config_state = CONFIG_STATE_MATCH;
 
     return g_config_state;
@@ -236,19 +253,15 @@ bool write_capture_to_sd(const uint8_t *buf, uint32_t len, uint32_t sample_hz, c
     
     if (!buf || len == 0) {
         printf("SD: invalid write buffer.\n");
-        neopixel_set_rgb(100, 0, 0); //red
         return false;
     }
 
     if (!sd_init()) {
         printf("SD: sd_init() failed.\n");
-        neopixel_set_rgb(100, 0, 0); //red
-        
         // STORE TO FLASH****
         // logic_save_capture_to_flash_raw(buf, len, sample_hz, trigger_time, daq_num);
-        return false; 
+        return false;
     }
-    neopixel_set_rgb(0, 0, 100);  // blue while writing
 
     // Make sure prefixes have at least their defaults (in case load_config
     // was never called before this write).
@@ -282,7 +295,6 @@ bool write_capture_to_sd(const uint8_t *buf, uint32_t len, uint32_t sample_hz, c
     printf("SD: f_open(%s) result: %s\n", filename, FRESULT_str(fr));
     if (fr != FR_OK) {
         printf("SD: f_open(%s) failed (%s)\n", filename, FRESULT_str(fr));
-        neopixel_set_rgb(100, 0, 0);
         // logic_save_capture_to_flash_raw(buf, len, sample_hz, trigger_time, daq_num);
         return false;
     }
@@ -294,7 +306,6 @@ bool write_capture_to_sd(const uint8_t *buf, uint32_t len, uint32_t sample_hz, c
         printf("SD: f_write failed (%u/%lu, %s)\n",
                written, (unsigned long)len, FRESULT_str(fr));
         (void)f_close(&fil);
-        neopixel_set_rgb(100, 0, 0);
         // logic_save_capture_to_flash_raw(buf, len, sample_hz, trigger_time, daq_num);
         return false;
     }
@@ -302,13 +313,11 @@ bool write_capture_to_sd(const uint8_t *buf, uint32_t len, uint32_t sample_hz, c
     fr = f_close(&fil);
     if (fr != FR_OK) {
         printf("SD: f_close failed but should be chill (%s)\n", FRESULT_str(fr));
-        neopixel_set_rgb(100, 0, 0);
         return false;
     }
 
     printf("SD: wrote %lu bytes to %s\n", (unsigned long)len, filename);
     g_file_index++;
-    // neopixel_set_rgb(0, 100, 0);  // green on success
     return true;
 }
 
@@ -438,7 +447,7 @@ static void write_run_metadata_file(void) {
     snprintf(line, sizeof(line), "RUN_INDEX=%lu\n", (unsigned long)g_run_index);
     f_puts(line, &fil);
 
-    snprintf(line, sizeof(line), "SAMPLE_HZ=%u\n", DEFAULT_SAMPLE_HZ);
+    snprintf(line, sizeof(line), "SAMPLE_HZ=%u\n", g_target_sample_hz);
     f_puts(line, &fil);
 
     snprintf(line, sizeof(line), "N=%u\n", (unsigned)g_num_periphs);

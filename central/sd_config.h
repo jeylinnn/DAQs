@@ -56,6 +56,12 @@ void sd_unmount(void);
 /* Number of peripherals, from config.txt "N = _" (default DEFAULT_N_PERIPHS). */
 uint8_t sd_get_num_periphs(void);
 
+/* Target sample rate, from config.txt "SAMPLE_HZ = _" (default DEFAULT_SAMPLE_HZ). */
+uint32_t sd_get_sample_hz(void);
+
+/* Parse config.txt into g_num_periphs / g_prefixes / g_target_sample_hz.
+ * Safe to call once at boot, ahead of the per-cycle init_run_directory(). */
+void sd_load_config(void);
 
 void init_run_directory(void);
 // static void check_prefix_against_latest_run(void);

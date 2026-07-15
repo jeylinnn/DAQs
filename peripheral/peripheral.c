@@ -24,9 +24,13 @@
 #include "capture.h"
 
 // ---------- Config ----------
-const uint TRIGGER_PIN   = 11; 
+const uint TRIGGER_PIN   = 11;
 const uint ARM_PIN       = SPI_RX_PIN;
 const bool TRIGGER_LEVEL = true;
+
+// ---------- Handshake / sample-rate config protocol (mirrors central.c) ----------
+#define HANDSHAKE_OK_BYTE   0xA5u
+#define SAMPLE_HZ_MIN       1000u
 
 static uint32_t g_capture_index    = 0;
 static uint32_t g_target_sample_hz = DEFAULT_SAMPLE_HZ;
@@ -63,6 +67,20 @@ static void arm_and_trigger_init(void) {
     gpio_init(TRIGGER_PIN);
     gpio_set_dir(TRIGGER_PIN, GPIO_IN);
     gpio_pull_down(TRIGGER_PIN);
+}
+
+// Recompute the PIO capture state machine's clock divider for a new target
+// sample rate and reinit it in place (safe: only called while the SM is
+// disabled, before capture starts). Returns the actual applied Hz, or 0 if
+// hz is out of range (SM left at its previous configuration).
+static uint32_t reconfigure_sample_rate(PIO pio, uint sm, uint offset, uint32_t hz) {
+    uint32_t f_sys = clock_get_hz(clk_sys);
+    if (hz < SAMPLE_HZ_MIN || hz > f_sys / 2) {
+        return 0;
+    }
+    float clkdiv = (float)f_sys / (2.0f * (float)hz);
+    clk_sample_sm_init(pio, sm, offset, ADC_CLK_PIN, CAPTURE_PIN_BASE, clkdiv);
+    return (uint32_t)((float)f_sys / (2.0f * clkdiv) + 0.5f);
 }
 
 // ---------- Main ----------
@@ -114,6 +132,51 @@ int main(void) {
 
     uint32_t sample_hz = (uint32_t)((float)f_sys / (2.0f * clkdiv) + 0.5f);
     printf("Configured sample rate ~%u Hz (clkdiv=%.3f)\n", sample_hz, clkdiv);
+
+    // ---------- One-time handshake: receive sample rate from central ----------
+    gpio_init(SPI_CS_PIN);
+    gpio_set_dir(SPI_CS_PIN, GPIO_IN);
+    gpio_pull_down(SPI_CS_PIN);
+
+    clock_configure( //very necessary
+        clk_peri,
+        0, // glitchless mux not used for clk_peri
+        CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,
+        125000000, // input Hz
+        125000000  // output Hz (after divider)
+    ); // else the transfer defaults to some bullshit where each byte is frameshifted down and the most significant bit is the same
+
+    // Phase 1: receive the 4-byte little-endian sample rate from central.
+    printf("Waiting for handshake (CS low) from central...\n");
+    while (gpio_get(SPI_CS_PIN)) tight_loop_contents();
+    spi_slave_init();
+    uint8_t cfg_rx[4] = {0};
+    spi_read_blocking(SPI_SLAVE_INST, 0, cfg_rx, sizeof(cfg_rx));
+    spi_slave_deinit();
+
+    uint32_t requested_hz = (uint32_t)cfg_rx[0]
+                           | ((uint32_t)cfg_rx[1] << 8)
+                           | ((uint32_t)cfg_rx[2] << 16)
+                           | ((uint32_t)cfg_rx[3] << 24);
+
+    uint32_t applied_hz = reconfigure_sample_rate(pio, sm, prog_off, requested_hz);
+    uint8_t status = (applied_hz != 0) ? HANDSHAKE_OK_BYTE : 0x00;
+    if (applied_hz != 0) {
+        sample_hz = applied_hz;
+        printf("Handshake: applied sample rate %u Hz\n", sample_hz);
+    } else {
+        printf("Handshake: rejected requested rate %lu Hz; keeping %u Hz\n",
+               (unsigned long)requested_hz, sample_hz);
+    }
+
+    // Phase 2: report status back to central.
+    gpio_init(SPI_CS_PIN);
+    gpio_set_dir(SPI_CS_PIN, GPIO_IN);
+    gpio_pull_down(SPI_CS_PIN);
+    while (gpio_get(SPI_CS_PIN)) tight_loop_contents();
+    spi_slave_init();
+    spi_write_blocking(SPI_SLAVE_INST, &status, 1);
+    spi_slave_deinit();
 
     // set_sys_clock_khz(124, true);
     // ---------- Capture loop ----------
@@ -177,10 +240,10 @@ int main(void) {
         printf("Capture complete.\n");
          // print # samples recorded in capture_buf
         printf("Number of samples recorded: %lu\n", (unsigned long)buf_size_words);
-        
+
         printf("Waiting for CS low from central...\n");
         printf("System clock: %u Hz\n", clock_get_hz(clk_sys));
-        
+
 
         while (gpio_get(SPI_CS_PIN)) tight_loop_contents();
         spi_slave_init();
